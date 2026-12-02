@@ -7,9 +7,9 @@ require (
 	github.com/go-ole/go-ole v1.2.6
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/libp2p/zeroconf/v2 v2.2.0
-	github.com/quic-go/quic-go v0.63.0
+	github.com/quic-go/quic-go v0.66.0
 	github.com/saltosystems/winrt-go v0.0.0-20261015065339-8ef619c103a3
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.50.0
 	tinygo.org/x/bluetooth v0.17.0
 )
 
