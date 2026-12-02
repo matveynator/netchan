@@ -964,9 +964,10 @@ func closeOwnedChannel[T any](channel chan T) {
 // bidirectional Channel in Channels and retains it across physical reconnects.
 type Listener[T any] struct {
 	Channels <-chan *Channel[T]
-	Errors   <-chan error
-	Done     <-chan struct{}
-	Address  string
+	// Errors reports best-effort diagnostics. A full buffer drops new errors.
+	Errors  <-chan error
+	Done    <-chan struct{}
+	Address string
 
 	node *node
 }
@@ -1001,7 +1002,8 @@ func Listen[T any](address string, configurations ...Config) (*Listener[T], erro
 		return nil, err
 	}
 	accepted := make(chan *Channel[T])
-	if err := publishRoot(node, accepted, configuration.Capacity); err != nil {
+	offers := make(chan listenerOffer[T])
+	if err := publishRoot(node, offers, configuration.Capacity); err != nil {
 		_ = node.Close()
 		return nil, err
 	}
@@ -1013,7 +1015,7 @@ func Listen[T any](address string, configurations ...Config) (*Listener[T], erro
 	errorsChannel := make(chan error, 32)
 	done := make(chan struct{})
 	listener := &Listener[T]{Channels: accepted, Errors: errorsChannel, Done: done, Address: networkListener.Addr().String(), node: node}
-	go forwardListenerLifecycle(node, accepted, errorsChannel, done)
+	go forwardListenerLifecycle(node, offers, accepted, errorsChannel, done)
 	return listener, nil
 }
 
@@ -1085,19 +1087,54 @@ func unusedTLSConfiguration() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS13}
 }
 
-func forwardListenerLifecycle[T any](node *node, accepted chan *Channel[T], reported chan error, done chan struct{}) {
-	defer close(accepted)
-	defer close(reported)
+// listenerOffer lets a session request delivery through the sole owner of
+// the public Channels channel.
+type listenerOffer[T any] struct {
+	channel     *Channel[T]
+	sessionDone <-chan struct{}
+	reply       chan<- bool
+}
+
+func forwardListenerLifecycle[T any](node *node, offers <-chan listenerOffer[T], accepted chan *Channel[T], reported chan error, done chan struct{}) {
+	diagnosticsDone := make(chan struct{})
+	go forwardListenerErrors(node.errors, reported, node.done, diagnosticsDone)
 	defer close(done)
+	defer func() { <-diagnosticsDone }()
+	defer close(accepted)
 	for {
 		select {
-		case err := <-node.errors:
+		case offer := <-offers:
+			delivered := false
 			select {
-			case reported <- err:
+			case accepted <- offer.channel:
+				delivered = true
+			case <-offer.sessionDone:
+			case <-node.done:
+				return
+			}
+			select {
+			case offer.reply <- delivered:
 			case <-node.done:
 				return
 			}
 		case <-node.done:
+			return
+		}
+	}
+}
+
+func forwardListenerErrors(source <-chan error, reported chan<- error, nodeDone <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	defer close(reported)
+	for {
+		select {
+		case err := <-source:
+			// Diagnostics are optional even when the application keeps the listener open.
+			select {
+			case reported <- err:
+			default:
+			}
+		case <-nodeDone:
 			return
 		}
 	}
@@ -3214,7 +3251,7 @@ type preparedOutboundFrame struct {
 	reservedBytes uint64
 }
 
-func publishRoot[T any](node *node, accepted chan<- *Channel[T], capacity int) error {
+func publishRoot[T any](node *node, offers chan<- listenerOffer[T], capacity int) error {
 	elementType := reflect.TypeOf((*T)(nil)).Elem()
 	if err := validateNetworkType(elementType); err != nil {
 		return err
@@ -3230,7 +3267,7 @@ func publishRoot[T any](node *node, accepted chan<- *Channel[T], capacity int) e
 				channel.abortSession = session.abort
 				bridgeDone := startRootChannelBridge(session, identifier, channel, incoming)
 				go func() {
-					if !offerAcceptedChannel(accepted, channel, session.done, node.done) {
+					if !offerAcceptedChannel(offers, channel, session.done, node.done) {
 						_ = session.Close()
 						return
 					}
@@ -3258,15 +3295,18 @@ func publishRoot[T any](node *node, accepted chan<- *Channel[T], capacity int) e
 	}
 }
 
-func offerAcceptedChannel[T any](accepted chan<- *Channel[T], channel *Channel[T], sessionDone, nodeDone <-chan struct{}) (offered bool) {
-	defer func() {
-		if recover() != nil {
-			offered = false
-		}
-	}()
+func offerAcceptedChannel[T any](offers chan<- listenerOffer[T], channel *Channel[T], sessionDone, nodeDone <-chan struct{}) bool {
+	reply := make(chan bool, 1)
 	select {
-	case accepted <- channel:
-		return true
+	case offers <- listenerOffer[T]{channel: channel, sessionDone: sessionDone, reply: reply}:
+	case <-sessionDone:
+		return false
+	case <-nodeDone:
+		return false
+	}
+	select {
+	case accepted := <-reply:
+		return accepted
 	case <-sessionDone:
 		return false
 	case <-nodeDone:
