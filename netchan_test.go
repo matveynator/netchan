@@ -112,6 +112,44 @@ func TestListenerShutdownWhileAdmissionPending(t *testing.T) {
 	}
 }
 
+func TestListenerAcceptsWithFullDiagnostics(t *testing.T) {
+	nodeDone := make(chan struct{})
+	defer close(nodeDone)
+	diagnostics := make(chan error)
+	listenerNode := &node{errors: diagnostics, done: nodeDone}
+	offers := make(chan listenerOffer[int])
+	accepted := make(chan *Channel[int])
+	reported := make(chan error, 1)
+	queuedDiagnostic := errors.New("queued diagnostic")
+	reported <- queuedDiagnostic
+	go forwardListenerLifecycle(listenerNode, offers, accepted, reported, make(chan struct{}))
+
+	for range 2 {
+		select {
+		case diagnostics <- errors.New("additional diagnostic"):
+		case <-time.After(5 * time.Second):
+			t.Fatal("listener stopped reading diagnostics")
+		}
+	}
+
+	newChannel := new(Channel[int])
+	reply := make(chan bool, 1)
+	select {
+	case offers <- listenerOffer[int]{channel: newChannel, reply: reply}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("full diagnostic buffer blocked admission")
+	}
+	if received := receiveWithTimeout(t, accepted); received != newChannel {
+		t.Fatal("listener delivered the wrong channel")
+	}
+	if delivered := receiveWithTimeout(t, reply); !delivered {
+		t.Fatal("listener did not acknowledge admission")
+	}
+	if received := receiveWithTimeout(t, reported); received != queuedDiagnostic {
+		t.Fatal("listener replaced the queued diagnostic")
+	}
+}
+
 func TestStaticChannelBindings(t *testing.T) {
 	type task struct {
 		Text  string

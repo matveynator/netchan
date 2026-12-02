@@ -964,9 +964,10 @@ func closeOwnedChannel[T any](channel chan T) {
 // bidirectional Channel in Channels and retains it across physical reconnects.
 type Listener[T any] struct {
 	Channels <-chan *Channel[T]
-	Errors   <-chan error
-	Done     <-chan struct{}
-	Address  string
+	// Errors reports best-effort diagnostics. A full buffer drops new errors.
+	Errors  <-chan error
+	Done    <-chan struct{}
+	Address string
 
 	node *node
 }
@@ -1086,9 +1087,8 @@ func unusedTLSConfiguration() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS13}
 }
 
-// listenerOffer transfers one pending acceptance to the listener owner.
-// Only forwardListenerLifecycle may send to or close the public Channels
- // channel; session workers never race its close.
+// listenerOffer lets a session request delivery through the sole owner of
+// the public Channels channel.
 type listenerOffer[T any] struct {
 	channel     *Channel[T]
 	sessionDone <-chan struct{}
@@ -1096,8 +1096,10 @@ type listenerOffer[T any] struct {
 }
 
 func forwardListenerLifecycle[T any](node *node, offers <-chan listenerOffer[T], accepted chan *Channel[T], reported chan error, done chan struct{}) {
+	diagnosticsDone := make(chan struct{})
+	go forwardListenerErrors(node.errors, reported, node.done, diagnosticsDone)
 	defer close(done)
-	defer close(reported)
+	defer func() { <-diagnosticsDone }()
 	defer close(accepted)
 	for {
 		select {
@@ -1115,13 +1117,24 @@ func forwardListenerLifecycle[T any](node *node, offers <-chan listenerOffer[T],
 			case <-node.done:
 				return
 			}
-		case err := <-node.errors:
+		case <-node.done:
+			return
+		}
+	}
+}
+
+func forwardListenerErrors(source <-chan error, reported chan<- error, nodeDone <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	defer close(reported)
+	for {
+		select {
+		case err := <-source:
+			// Diagnostics are optional even when the application keeps the listener open.
 			select {
 			case reported <- err:
-			case <-node.done:
-				return
+			default:
 			}
-		case <-node.done:
+		case <-nodeDone:
 			return
 		}
 	}

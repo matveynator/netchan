@@ -1,6 +1,6 @@
 module github.com/matveynator/netchan/v2
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/ebitengine/purego v0.11.1
