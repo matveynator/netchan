@@ -9,7 +9,7 @@ require (
 	github.com/libp2p/zeroconf/v2 v2.2.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/saltosystems/winrt-go v0.0.0-20261015065339-8ef619c103a3
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	tinygo.org/x/bluetooth v0.17.0
 )
 
